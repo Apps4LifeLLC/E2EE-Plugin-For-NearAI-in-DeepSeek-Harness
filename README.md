@@ -1,78 +1,87 @@
-# NEAR AI E2EE for DeepSeek Harness
+# dsh-llm-nearai-tee
 
-A DeepSeek Harness provider plugin that routes one provider — `nearai-e2ee` —
-through NEAR AI's verified, end-to-end-encrypted Chat Completions transport.
+A small DeepSeek Harness provider plugin that routes **one** provider route,
+`nearai-e2ee`, through NEAR AI's verified, end-to-end-encrypted Chat
+Completions transport.
 
-Before anything is sent it verifies the NEAR AI Gateway and the selected model's
-TEE attestation, then encrypts the SDK-supported Chat fields to the attested
-model key. Text and reasoning stream live; **tool calls are held back until the
-response receipt verifies as `provider_tee`**. A failed verification rejects the
-completion and locks the route until Harness restarts.
-
-## Requirements
-
-- DeepSeek Harness Desktop (the Web GUI) with the plugin manager
-- A NEAR AI API key
-- Node.js + npm **only** if you need to install dependencies or rebuild
+It is intentionally not a proxy: the adapter runs in the Harness Host process
+and calls the official `@nearai/inference-sdk` directly.
 
 ## Install
 
-1. In the **root of the project you open in Harness**, create a folder named
-   `plugins`.
-2. Download this repository and copy the **whole plugin folder** into it, so the
-   layout is:
+Requirements: Node.js 22 or newer, pnpm on `PATH`, and a DeepSeek Harness
+installation with the `dsh` CLI.
 
-   ```
-   plugins/
-     dsh-llm-nearai-tee/
-       package.json
-       lib/index.js
-       client.js
-       ...
-   ```
-
-   The folder name itself does not matter, but the path you point the agent at
-   must be the folder that **directly contains `package.json`**. The `name`
-   inside `package.json` (`dsh-llm-nearai-tee`) is the plugin's identity and must
-   not be changed.
-
-3. Open a new chat in **Creator mode** and paste:
-
-   > Install the DeepSeek Harness plugin in `./plugins/dsh-llm-nearai-tee` (use
-   > your folder's name if you renamed it). Run `npm install --omit=dev` in that
-   > folder, then call `plugin_manager` `install_bundle` with the folder's
-   > absolute path and approve the request. Do not edit any files; report the
-   > `application` value and any warnings.
-
-4. Add your NEAR AI key (below).
-
-5. **Quit and relaunch DeepSeek Harness.** The host plugin and its UI half load
-   at startup; there is no live update.
-
-6. Open the model menu and pick **NEAR AI — Verified Private TEE (E2EE)**.
-
-### Add your API key
-
-Easiest: **Settings → Models → NEAR AI** and paste the key.
-
-Or write it once to the credential store:
+The packaged build is `dsh-llm-nearai-tee-0.3.1.tgz`, in this folder. Install it
+into the profile that runs your Harness:
 
 ```sh
-mkdir -p ~/.dsh && cat > ~/.dsh/.credentials.yaml <<'YAML'
-version: 1
-refs:
-  NEARAI_API_KEY: sk-your-key-here
-YAML
-chmod 600 ~/.dsh/.credentials.yaml
+dsh plugin --profile web add "file:$PWD/dsh-llm-nearai-tee-0.3.1.tgz"
 ```
 
-The plugin resolves `NEARAI_API_KEY`, then `NEAR_AI_API_KEY`, then the same
-names in the environment that launched Harness. A stored value wins.
+Replace `web` with your profile name — the Desktop app uses `desktop`. The
+command installs the package, resolves its dependencies, and adds it to the
+profile's bundle list.
 
-## Use
+Then **restart Harness**. A running Host keeps the previous module generation in
+memory, so the new code is only loaded on the next start. Refresh the page
+afterwards to load the badge.
 
-The model menu lists the two allowlisted models. The same menu has the effort
-row:
+Use the tarball rather than the source folder: installing the folder links it
+instead of copying it, and a linked folder's dependencies are not installed, so
+the adapter fails to start with a missing `@nearai/inference-sdk`. If you want
+to run from source instead, run `npm install --omit=dev` in this folder first,
+then install it with `link:$PWD`.
+
+Finally, add an API key — see [API key](#api-key-harness-credential-store-recommended).
+
+## What it does
+
+- Verifies the NEAR AI Gateway and the selected model's TEE attestation before
+  sending the prompt. `e2ee: true` is hardcoded and cannot be turned off.
+- Encrypts the SDK-supported Chat fields to the verified model key (user,
+  system/developer, assistant, reasoning, tool calls/arguments, tool results).
+- Streams text and reasoning deltas live.
+- Buffers tool calls and holds them back until `verifyResponse(completion.id)`
+  succeeds and the receipt says `provider_tee`.
+- Exposes reasoning-effort choices (Off, Low, High, Max) for the model picker.
+- Adds a badge to the composer dock beside the activity and usage pills: a
+  verification state on this route, and a red `Not E2EE` warning on any other.
+- On a verification failure, rejects the completion and latches a profile-wide
+  `VERIFICATION_LOCKOUT`: later requests fail until Harness is restarted or the
+  plugin is reloaded.
+- Refuses any model outside the allowlist, unsupported options, and missing
+  keys. There is no fallback route.
+
+## Allowed models
+
+| Model ID | Notes |
+|---|---|
+| `deepseek-ai/DeepSeek-V4.1-Flash-1017` | Default |
+| `deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated` | Optional variant |
+
+To restrict the route to one model, remove the other entry from `MODELS` in
+`src/index.ts` and rebuild.
+
+## Images
+
+Both models accept images (NEAR lists them as text + image input). Images in
+user messages and tool results are read from Harness's attachment service,
+re-encoded to at most 2048×2048 pixels and 1 MiB each, and sent as
+`image_url` data URLs. The SDK encrypts a message's whole content list, so an
+image is end-to-end encrypted exactly like text. Each image is preceded by the
+same text handle Harness's own routes use (name, size, and the read-only path
+the model's tools can open).
+
+A tool result's images follow the run of tool results in one user message
+(Chat Completions tool messages are text-only). A request carries at most 20
+images and 8 MiB of base64 image data; over that it fails with
+`IMAGE_OFFLOAD_REQUIRED` and Harness swaps the oldest images for text
+placeholders and retries. Images in assistant messages are refused.
+
+## Reasoning effort
+
+The picker offers one row per distinct wire value:
 
 | Picker row | Sent as `reasoning_effort` |
 |---|---|
@@ -81,93 +90,201 @@ row:
 | High | `high` |
 | Max | `max` |
 
-NEAR AI maps its own `medium` onto `high`, so Medium is not offered — it would
-send the same value as High. With no effort selected the field is omitted.
+NEAR AI maps its own `medium` onto `high`, so Medium is not offered as a fifth
+row — it would send the same value as High. The selection is per session and
+applies to the next request; a running step keeps the effort it started with.
+With no selection the field is omitted and the provider default applies.
 
-While the provider is selected, a shield badge appears in the composer dock
-beside the activity and usage stats:
+## API key: Harness credential store (recommended)
+
+The plugin resolves, in order:
+
+1. the `NEARAI_API_KEY` credential reference,
+2. the `NEAR_AI_API_KEY` credential reference (the existing profile convention),
+3. the same names in the launch environment.
+
+The local store is a YAML file at `~/.dsh/.credentials.yaml` (or
+`$DSH_HOME/.credentials.yaml`) by default. It is created owner-only and refuses
+to load if another user can read it.
+
+Edit it directly:
+
+```yaml
+version: 1
+
+refs:
+  NEARAI_API_KEY: sk-…
+```
+
+Then:
+
+```sh
+chmod 600 ~/.dsh/.credentials.yaml
+```
+
+The store watches the file and reloads automatically; no restart is needed for
+a key change. A stored value takes precedence over the environment. If you
+prefer not to edit the file, enter the key in the Models/credentials UI for the
+NEAR AI provider; it writes the same reference space.
+
+Security note: the file is plaintext YAML with owner-only permissions. Any
+process running as your OS user can read it. It is not the macOS Keychain. It
+is still better than a session-wide `launchctl` variable because it is
+persistent, scoped to Harness, and not visible to every GUI app.
+
+## Build
+
+```sh
+npm run build
+```
+
+The committed runtime entry is `lib/index.js`. Rebuild after changing
+`src/index.ts`. The browser half is the plain-JavaScript `client.js`, which
+needs no build step.
+
+## Tests
+
+```sh
+node --test test/adapter.test.mjs
+```
+
+The tests use a fake SDK client and assert, among other things, that text may
+flow before verification but **no** tool-call chunk is released before
+`provider_tee` verification, that a Gateway receipt is rejected and latches a
+lockout, that a failed signature is not retried, and that tool-call IDs and
+argument strings survive translation.
+
+## Configuration
+
+| Field | Default | Meaning |
+|---|---|---|
+| `maxOutputTokens` | `128000` | Cap per reply when the caller names none (max `131072`) |
+| `maxConcurrentRequests` | `25` | In-flight request limit |
+| `requestTimeoutMs` | `1800000` | Whole-request timeout, 30 min (max `1800000`). A reply still streaming when it fires fails as `TIMEOUT`, with no lockout |
+| `attestationCacheTimeToLiveMs` | `3600000` | SDK attestation cache; `0` verifies every request |
+| `responseCacheTimeToLiveMs` | `3600000` | Retention of response bytes for `verifyResponse` |
+| `contextWindow` | `1000000` | Advisory context metadata for Harness |
+| `apiKeyEnv` | `NEARAI_API_KEY` | Preferred credential reference/env name |
+
+These are the values this bundle applies. The adapter's own fallbacks are lower
+(`2048` and `300000`) and are used only when a field is omitted, so an override
+that restates the config should restate every field it wants to keep.
+
+No configuration can disable E2EE, model attestation, or response
+verification.
+
+## Failure codes
+
+A request that fails before verification reports what NEAR actually did:
+`AUTH` (HTTP 401/403), `RATE_LIMIT` (429), `SERVER` (HTTP 5xx, or an error
+event NEAR sent mid-response, with its type), `INVALID_REQUEST` (other HTTP
+4xx, with the status), `TRANSPORT` (connection failed), `TIMEOUT`. The OpenAI
+client inside the SDK throws its own `APIError` for HTTP errors and wraps
+fetch failures in `APIConnectionError`; both are read through, including the
+cause chain, so an E2EE/signature failure raised inside fetch still latches
+the lockout. `PROVIDER_ERROR` is left only for errors of an unknown class,
+and names that class. NEAR's HTTP 400 "Provider failed for model …: Upstream
+request failed" is an outage of the model host behind the gateway, so it maps
+to `SERVER`.
+
+## Text that is valid JSON
+
+The SDK encrypts a string content as that string and a content-part list as
+its JSON text, so NEAR's E2EE server cannot tell them apart after decryption
+and reads valid-JSON content back as structured content. A tool that prints
+`[]` arrived as an empty part list; the model host rejected the request
+(HTTP 400 "Provider failed …: Upstream request failed") and every later turn
+of that chat failed the same way. The plugin therefore sends any text that
+parses as JSON as an explicit one-part list (`[{"type":"text","text":…}]`),
+which decodes back to exactly the original text. Other text is unchanged.
+
+## Retries
+
+Off by default. Opt in with Harness's own `retryPolicy` shape inside this
+route's config (normal mode only):
+
+```yaml
+retryPolicy:
+  mode: normal
+  maxRetries: 3
+  retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TRANSPORT]
+  backoff: { initialDelayMs: 2000, maxDelayMs: 30000, jitterRatio: 0.2 }
+```
+
+Only `EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER`, `TIMEOUT` and `TRANSPORT` can be
+listed; a verification failure can never be retried. Harness discards a failed
+attempt's partial output and runs none of its tool calls, so a retry starts
+clean — but each retry is a new paid request.
+
+## Selecting it in Harness
+
+After the bundle is installed and enabled, the model picker shows the provider
+**NEAR AI — Verified Private TEE (E2EE)** under the route `nearai-e2ee`. This
+bundle makes it the default route for new sessions, so a fresh chat starts on
+it; a model selection saved elsewhere in the profile still takes precedence.
+Choose an effort from the same menu once a model is selected.
+
+## E2EE badge
+
+The composer dock shows a shield badge beside the activity and usage pills. It
+is present in every session: on this route it reports verification, and on any
+other route it warns that the session is not encrypted.
 
 | Badge | Meaning |
 |---|---|
-| `E2EE · ready` | route selected, no turn yet |
-| `E2EE · verifying…` | response streaming; tool calls still withheld |
-| `E2EE · verified` | last completed turn carried a verified `provider_tee` receipt |
-| `E2EE · not verified` | last turn ended in a verification failure |
+| `Not E2EE` | the session is on another route; requests are not end-to-end encrypted |
+| `E2EE · ready` | the route is selected; no turn has completed on it yet |
+| `E2EE · working` | a turn is running; nothing is verified yet and tool calls are withheld |
+| `E2EE · verified` | every turn since the route was selected carried a verified `provider_tee` receipt |
+| `E2EE · not verified` | a turn completed on this route without passing verification |
 
-The badge is hidden when the selected model is on another provider. It reads
-only shipped client state, adds no transcript rows, and puts nothing into model
-context.
+The badge reads only shipped client state — the session's model-selection
+projection, its running flag, and the kind of its last chat node. It adds no
+transcript rows, so nothing enters model context, and it is a status display,
+not cryptographic proof: the proof is the `provider_tee` check in the adapter.
+Green is deliberately conservative: switching a session onto this route after
+turns have already run on another route shows `ready`, not `verified`, until a
+turn completes on the E2EE route.
 
-## Supported models
+The pre-existing `near-ai` route (pi-ai) is a separate, non-E2EE route. It is
+not changed by this plugin; on it the badge reads `Not E2EE`.
 
-| Model ID | |
-|---|---|
-| `deepseek-ai/DeepSeek-V4.1-Flash-1017` | default |
-| `deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated` | optional variant |
+## Verified vs. not verified
 
-The allowlist is **hardcoded on purpose**. The plugin does not discover models
-from NEAR AI's catalog, because a catalog entry does not prove a model is served
-with E2EE. Any other model id is refused before a request is sent — there is no
-silent fallback to a non-E2EE route.
+**Verified by the SDK on each request**
 
-To add a model, confirm NEAR AI serves it with E2EE, then edit `MODELS` in
-`src/index.ts` and rebuild. Or ask your agent in Creator mode:
+- Gateway TEE attestation and TLS identity (Node entry point).
+- Model deployment TEE attestation for the selected model.
+- E2EE model-key binding to that attestation.
+- Authenticated decryption of supported response fields.
+- Response receipt bound to the exact encrypted request/response bytes.
+- Receipt signer equals the attested model signer (`provider_tee`).
 
-> Add `<model-id>` to the `MODELS` allowlist in
-> `plugins/dsh-llm-nearai-tee/src/index.ts`, run `npm run build`, then run
-> `npm test` and report the result.
+**Not verified by this plugin**
 
-## Updating
+- A local allowlist of approved deployment measurements or image digests. The
+  SDK verifies attestation but does not compare measurements to an allowlist
+  unless a `deploymentPolicy` is supplied. This plugin does not supply one.
+- HTTP metadata, headers, authentication metadata, URL/query parameters, or
+  Chat fields outside the SDK's E2EE table. Those may remain visible.
+- Data after decryption inside the Harness process. Prompt and completion
+  plaintext necessarily exists there, and is subject to any logging performed
+  elsewhere in Harness.
+- Text shown live before `verifyResponse` succeeds. Tool calls are held back,
+  but the operator explicitly chose live text.
 
-Replace the plugin folder's **contents in place** at the same path with the new
-version, then quit and relaunch Harness. Nothing else is required: the profile
-links the folder, so `install_bundle` will say `already-installed` on an update.
+## Stopping requests
 
-If you moved the folder to a different path, remove the old install first:
+Disable or remove this bundle in the Harness plugin manager, or change the
+selected model away from `nearai-e2ee`. There is no paid-request retry and no
+automatic fallback.
 
-```text
-remove_bundle dsh-llm-nearai-tee
-install_bundle <absolute path to the new folder>
-```
+## Updating the SDK
 
-then restart. Never keep two enabled copies — both would register the same
-provider and the second would fail with `DUPLICATE_ADAPTER`.
+The plugin pins `@nearai/inference-sdk` to `0.2.1`. To update:
 
-## Troubleshooting
-
-| Symptom | Fix |
-|---|---|
-| Provider not in the model menu | Confirm the install reported `application: applied`, then quit and relaunch |
-| `already-installed` | Expected for an in-place update. On a new machine it means an older copy is linked: `remove_bundle` first |
-| `DUPLICATE_ADAPTER` | Two copies are enabled — remove one |
-| `MISSING_API_KEY` | Add a key to the credential store or environment, then retry |
-| Badge never appears | Make sure the selected model is on this provider; reload the page or restart |
-| `VERIFICATION_LOCKOUT` | A response failed verification by design. Restart Harness to clear it |
-
-## Security
-
-- E2EE is hardcoded. No configuration can disable encryption or attestation.
-- Tool calls are never released before a `provider_tee` receipt verifies.
-- Text and reasoning are shown before verification — that is a deliberate
-  trade-off so streaming feels live. Only tool calls wait.
-- A failed verification locks the route until Harness restarts.
-- The plugin does **not** pin deployment measurements against a local allowlist;
-  it trusts NEAR AI's attestation chain. See [SECURITY.md](SECURITY.md) for the
-  exact verified / not-verified boundary.
-
-## Repository layout
-
-```
-package.json          plugin manifest (host + client halves)
-cordis.patch.yml      Loader patch that inserts the provider row
-lib/index.js          committed host build (no build needed to run)
-src/index.ts          host source
-client.js             browser half: the composer-dock badge
-locale/en.json        display metadata for the plugin list
-icon.svg              plugin icon
-test/adapter.test.mjs node:test suite
-SECURITY.md           design and security details
-```
-
-Developer notes: `npm run build` compiles `src/` → `lib/`;
-`node --test test/adapter.test.mjs` runs the suite.
+1. Review the new SDK's `InferenceClient`, `verifyResponse`, and E2EE/attestation
+   docs.
+2. Update the exact version in `package.json`.
+3. Rebuild and rerun `node --test test/adapter.test.mjs`.
+4. Re-run one minimal live verification before relying on it.

@@ -1,12 +1,44 @@
-# Inserts the NEAR AI E2EE provider route.
+# NEAR AI E2EE route, the default model route, and the delegated-route policy.
+#
+# A matching override replaces the whole config, so every key is restated.
 - insert:
     - id: nearai-e2ee
       name: dsh-llm-nearai-tee
       config:
+        # 128k generated tokens per reply; reasoning tokens draw on this budget.
         maxOutputTokens: 128000
         maxConcurrentRequests: 25
-        requestTimeoutMs: 600000
+        # Total time per model reply, not per tool run. 1800000 = 30 min.
+        requestTimeoutMs: 1800000
         attestationCacheTimeToLiveMs: 3600000
         responseCacheTimeToLiveMs: 3600000
         contextWindow: 1000000
         apiKeyEnv: NEARAI_API_KEY
+        # Retry provider outages and dropped transports. TIMEOUT is excluded on
+        # purpose: one timeout already costs requestTimeoutMs. A failed TEE
+        # receipt is never retried; it latches the verification lockout.
+        retryPolicy:
+          mode: normal
+          maxRetries: 3
+          retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TRANSPORT]
+          backoff:
+            initialDelayMs: 2000
+            maxDelayMs: 30000
+            jitterRatio: 0.2
+# New sessions start on the E2EE route. A saved selection in a higher layer
+# (the profile patch) still wins over this default.
+- id: agent-default-model
+  config:
+    provider: nearai-e2ee
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+# Delegated work must not fall back to an unencrypted route: enabling this
+# policy records the E2EE routes as the only ones a new session may delegate on,
+# and child sessions inherit that record.
+- id: subagent-model-selection-settings
+  config:
+    enabled: true
+    allowedModels:
+      - provider: nearai-e2ee
+        model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+      - provider: nearai-e2ee
+        model: deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated

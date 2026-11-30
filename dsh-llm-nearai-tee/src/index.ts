@@ -23,7 +23,7 @@ import { InferenceClient } from "@nearai/inference-sdk/node";
 const PROVIDER = "nearai-e2ee";
 const DISPLAY_NAME = "NEAR AI — Verified Private TEE (E2EE)";
 const BASE_URL = "https://cloud-api.near.ai/v1";
-const USER_AGENT = "dsh-llm-nearai-tee/0.2.0";
+const USER_AGENT = "dsh-llm-nearai-tee/0.3.1";
 
 /** The only model IDs this route will ever send. */
 const MODELS = [
@@ -88,8 +88,46 @@ interface ToolRemovalBlock {
   type: "tool-removal";
   toolName: string;
 }
+/** Harness's durable image reference (`@deepseek-ai/dsh-attachment` ImageAttachmentRef). */
+interface ImageAttachmentRef {
+  attachmentId: string;
+  mediaType: string;
+  bytes: number;
+  width: number;
+  height: number;
+  name?: string;
+}
 interface ImageBlock {
   type: "image";
+  attachment: ImageAttachmentRef;
+  /** Harness offloaded this occurrence to fit image limits: send placeholder text. */
+  offloaded?: true;
+}
+/** Target the attachment service re-encodes a request image to. */
+interface ImageRequestTarget {
+  width: number;
+  height: number;
+  maxBytes: number;
+}
+/** One prepared request image (`RequestImageAttachment`). */
+interface RequestImage {
+  data: Uint8Array;
+  mediaType: string;
+  bytes: number;
+  width: number;
+  height: number;
+}
+/** The slice of Harness's attachment service this plugin uses. */
+interface AttachmentStoreLike {
+  readImageRequest(
+    ref: ImageAttachmentRef,
+    target: ImageRequestTarget,
+    signal?: AbortSignal,
+  ): Promise<RequestImage>;
+  imageHostPath?(ref: ImageAttachmentRef): string | undefined;
+}
+interface ImageAccess {
+  readonlyPath: string;
 }
 interface FileBlock {
   type: "file";
@@ -205,9 +243,14 @@ interface PreparedCall {
  */
 export class NearAiE2eeError extends Error {
   readonly code: string;
-  readonly failure: Readonly<{ message: string; code: string; status?: number }>;
+  readonly failure: Readonly<{
+    message: string;
+    code: string;
+    status?: number;
+    offloadImages?: number;
+  }>;
 
-  constructor(message: string, code: string, options: { cause?: unknown; status?: number } = {}) {
+  constructor(message: string, code: string, options: FailOptions = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "NearAiE2eeError";
     this.code = code;
@@ -215,14 +258,22 @@ export class NearAiE2eeError extends Error {
       message,
       code,
       ...(options.status === undefined ? {} : { status: options.status }),
+      ...(options.offloadImages === undefined ? {} : { offloadImages: options.offloadImages }),
     });
   }
+}
+
+interface FailOptions {
+  cause?: unknown;
+  status?: number;
+  /** With IMAGE_OFFLOAD_REQUIRED: how many oldest images Harness must offload. */
+  offloadImages?: number;
 }
 
 function fail(
   code: string,
   message: string,
-  options: { cause?: unknown; status?: number } = {},
+  options: FailOptions = {},
 ): NearAiE2eeError {
   return new NearAiE2eeError(message, code, options);
 }
@@ -250,6 +301,24 @@ export interface NearAiE2eeConfig {
   contextWindow?: number;
   /** Credential reference/env name holding the NEAR AI key. */
   apiKeyEnv?: string;
+  /**
+   * Harness retry policy for this route, in Harness's own `retryPolicy`
+   * shape. Normal mode only, and only transient codes may be listed — a
+   * verification failure is never retried. Default: no retries.
+   */
+  retryPolicy?: {
+    mode?: unknown;
+    maxRetries?: unknown;
+    retryableCodes?: unknown;
+    backoff?: { initialDelayMs?: unknown; maxDelayMs?: unknown; jitterRatio?: unknown };
+  };
+}
+
+interface ResolvedRetryPolicy {
+  mode: "normal";
+  maxRetries: number;
+  retryableCodes: readonly string[];
+  backoff: { initialDelayMs: number; maxDelayMs: number; jitterRatio: number };
 }
 
 interface ResolvedConfig {
@@ -260,6 +329,67 @@ interface ResolvedConfig {
   responseCacheTimeToLiveMs: number;
   contextWindow: number;
   apiKeyEnv: string;
+  retryPolicy: ResolvedRetryPolicy;
+}
+
+/**
+ * Codes a retry may be configured for: failures where NEAR produced no
+ * accepted response. Security codes (RESPONSE_VERIFICATION_FAILED,
+ * VERIFICATION_LOCKOUT) are deliberately absent and cannot be configured.
+ */
+const RETRYABLE_CODES = ["EMPTY_RESPONSE", "RATE_LIMIT", "SERVER", "TIMEOUT", "TRANSPORT"] as const;
+
+function resolveRetryPolicy(raw: NearAiE2eeConfig["retryPolicy"]): ResolvedRetryPolicy {
+  const policy = raw ?? {};
+  if (typeof policy !== "object" || policy === null || Array.isArray(policy)) {
+    throw new Error("nearai-e2ee: retryPolicy must be an object.");
+  }
+  for (const key of Object.keys(policy)) {
+    if (!["mode", "maxRetries", "retryableCodes", "backoff"].includes(key)) {
+      throw new Error(`nearai-e2ee: retryPolicy.${key} is not a known setting.`);
+    }
+  }
+  if (policy.mode !== undefined && policy.mode !== "normal") {
+    throw new Error('nearai-e2ee: retryPolicy.mode must be "normal" (unbounded retries are not offered).');
+  }
+  let codes: readonly string[] = ["RATE_LIMIT"];
+  if (policy.retryableCodes !== undefined) {
+    if (!Array.isArray(policy.retryableCodes)) {
+      throw new Error("nearai-e2ee: retryPolicy.retryableCodes must be a list.");
+    }
+    for (const code of policy.retryableCodes) {
+      if (!(RETRYABLE_CODES as readonly unknown[]).includes(code)) {
+        throw new Error(
+          `nearai-e2ee: retryPolicy.retryableCodes may only contain ${RETRYABLE_CODES.join(", ")}; got ${JSON.stringify(code)}.`,
+        );
+      }
+    }
+    codes = [...new Set(policy.retryableCodes as string[])].sort();
+  }
+  const backoff = policy.backoff ?? {};
+  if (typeof backoff !== "object" || backoff === null || Array.isArray(backoff)) {
+    throw new Error("nearai-e2ee: retryPolicy.backoff must be an object.");
+  }
+  for (const key of Object.keys(backoff)) {
+    if (!["initialDelayMs", "maxDelayMs", "jitterRatio"].includes(key)) {
+      throw new Error(`nearai-e2ee: retryPolicy.backoff.${key} is not a known setting.`);
+    }
+  }
+  const initialDelayMs = integer(backoff.initialDelayMs, 500, 0, 60_000, "retryPolicy.backoff.initialDelayMs");
+  const maxDelayMs = integer(backoff.maxDelayMs, 10_000, 0, 300_000, "retryPolicy.backoff.maxDelayMs");
+  if (maxDelayMs < initialDelayMs) {
+    throw new Error("nearai-e2ee: retryPolicy.backoff.maxDelayMs must be at least initialDelayMs.");
+  }
+  const jitterRatio = backoff.jitterRatio ?? 0.1;
+  if (typeof jitterRatio !== "number" || !(jitterRatio >= 0 && jitterRatio <= 1)) {
+    throw new Error("nearai-e2ee: retryPolicy.backoff.jitterRatio must be a number from 0 through 1.");
+  }
+  return {
+    mode: "normal",
+    maxRetries: integer(policy.maxRetries, 0, 0, 10, "retryPolicy.maxRetries"),
+    retryableCodes: codes,
+    backoff: { initialDelayMs, maxDelayMs, jitterRatio },
+  };
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -288,7 +418,7 @@ function resolveConfig(raw: NearAiE2eeConfig): ResolvedConfig {
   return {
     maxOutputTokens: integer(raw.maxOutputTokens, 2_048, 1, 131_072, "maxOutputTokens"),
     maxConcurrentRequests: integer(raw.maxConcurrentRequests, 25, 1, 64, "maxConcurrentRequests"),
-    requestTimeoutMs: integer(raw.requestTimeoutMs, 300_000, 1_000, 600_000, "requestTimeoutMs"),
+    requestTimeoutMs: integer(raw.requestTimeoutMs, 300_000, 1_000, 1_800_000, "requestTimeoutMs"),
     attestationCacheTimeToLiveMs: integer(
       raw.attestationCacheTimeToLiveMs,
       3_600_000,
@@ -305,6 +435,7 @@ function resolveConfig(raw: NearAiE2eeConfig): ResolvedConfig {
     ),
     contextWindow: integer(raw.contextWindow, 1_000_000, 1, 10_000_000, "contextWindow"),
     apiKeyEnv,
+    retryPolicy: resolveRetryPolicy(raw.retryPolicy),
   };
 }
 
@@ -443,11 +574,71 @@ function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): Requ
 /* Error mapping — never include response bodies or prompt text        */
 /* ------------------------------------------------------------------ */
 
+/**
+ * The SDK's typed failure, found on the error OR down its cause chain: the
+ * OpenAI client wraps whatever the SDK's fetch threw in an
+ * `APIConnectionError` with the original as `cause`, so a transport,
+ * attestation or E2EE failure raised inside fetch arrives one level down.
+ */
 function sdkFailureOf(error: unknown): SdkFailureLike | undefined {
+  let current = error;
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (typeof current !== "object" || current === null) return undefined;
+    const failure = (current as { failure?: unknown }).failure;
+    if (typeof failure === "object" && failure !== null) return failure as SdkFailureLike;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/** An OpenAI `APIError`'s HTTP status (set for non-2xx chat responses). */
+function httpStatusOf(error: unknown): number | undefined {
   if (typeof error !== "object" || error === null) return undefined;
-  const failure = (error as { failure?: unknown }).failure;
-  if (typeof failure !== "object" || failure === null) return undefined;
-  return failure as SdkFailureLike;
+  const status = (error as { status?: unknown }).status;
+  return typeof status === "number" ? status : undefined;
+}
+
+/**
+ * The error's class name. OpenAI's error classes leave `.name` as "Error",
+ * so the constructor name is what tells `APIConnectionError` from `APIError`.
+ */
+function errorNameOf(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  for (const name of [error.constructor?.name, (error as { name?: unknown }).name]) {
+    if (typeof name === "string" && name !== "Error" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) {
+      return name;
+    }
+  }
+  return undefined;
+}
+
+const UPSTREAM_FAILED = /upstream request failed/i;
+
+/** NEAR's error message, matched against — never copied into a user-visible message. */
+function serverMessageOf(error: unknown): string {
+  if (typeof error !== "object" || error === null) return "";
+  const body = (error as { error?: unknown }).error;
+  const inner =
+    typeof body === "object" && body !== null ? (body as { message?: unknown }).message : undefined;
+  if (typeof inner === "string") return inner;
+  const outer = (error as { message?: unknown }).message;
+  return typeof outer === "string" ? outer : "";
+}
+
+/**
+ * A short machine label (`code` / `type`) from an error event NEAR sent in
+ * the stream. Only identifier-shaped values — never free text from the body.
+ */
+function streamErrorLabel(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const body = (error as { error?: unknown }).error;
+  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  const own = error as Record<string, unknown>;
+  for (const value of [own.code, own.type, record.code, record.type]) {
+    if (typeof value === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(value)) return value;
+    if (typeof value === "number" && Number.isInteger(value)) return String(value);
+  }
+  return undefined;
 }
 
 function mapSdkError(
@@ -464,12 +655,15 @@ function mapSdkError(
   // The SDK carries an HTTP status inside `failure.details.status` on
   // `api.http_status`; `failure.status` is not populated by this version.
   const detailStatus = failureDetail(failure, "status");
+  // A non-2xx chat response is not seen by the SDK: it reaches the OpenAI
+  // client, which throws its own `APIError` carrying `status`.
   const status =
     typeof failure?.status === "number"
       ? failure.status
       : typeof detailStatus === "number"
         ? detailStatus
-        : undefined;
+        : httpStatusOf(error);
+  const name = errorNameOf(error);
 
   if (sdkCode === "api.transport_failed") {
     return fail("TRANSPORT", "Could not reach NEAR AI.", { cause: error });
@@ -497,19 +691,53 @@ function mapSdkError(
     return fail("RATE_LIMIT", "NEAR AI rate limit reached.", { cause: error, status });
   }
   if (status !== undefined && status >= 500) {
-    return fail("SERVER", "NEAR AI returned a server error.", { cause: error, status });
+    return fail("SERVER", `NEAR AI returned a server error (HTTP ${status}).`, {
+      cause: error,
+      status,
+    });
   }
   if (sdkCode !== undefined) {
     return fail(
       "INVALID_REQUEST",
-      `NEAR AI rejected the request (${sdkCode}).`,
+      `NEAR AI rejected the request (${sdkCode}${status === undefined ? "" : `, HTTP ${status}`}).`,
       { cause: error, status },
     );
   }
-  if (error instanceof TypeError) {
+  // NEAR answers an outage of the model host behind its gateway with HTTP 400
+  // "Provider failed for model …: Upstream request failed". That is a server
+  // failure, not a malformed request — the same request succeeds later.
+  if (status === 400 && UPSTREAM_FAILED.test(serverMessageOf(error))) {
+    return fail("SERVER", "NEAR AI's model host failed (HTTP 400, upstream request failed).", {
+      cause: error,
+      status,
+    });
+  }
+  if (status !== undefined && status >= 400) {
+    return fail("INVALID_REQUEST", `NEAR AI rejected the request (HTTP ${status}).`, {
+      cause: error,
+      status,
+    });
+  }
+  if (name === "APIConnectionTimeoutError") {
+    return fail("TIMEOUT", "NEAR AI did not start responding in time.", { cause: error });
+  }
+  if (name === "APIConnectionError" || error instanceof TypeError) {
     return fail("TRANSPORT", "Could not reach NEAR AI.", { cause: error });
   }
-  return fail("PROVIDER_ERROR", "NEAR AI request failed.", { cause: error });
+  // An `error` event inside the stream: an APIError with no HTTP status.
+  if (name === "APIError") {
+    const label = streamErrorLabel(error);
+    return fail(
+      "SERVER",
+      `NEAR AI reported an error mid-response${label === undefined ? "" : ` (${label})`}.`,
+      { cause: error },
+    );
+  }
+  return fail(
+    "PROVIDER_ERROR",
+    `NEAR AI request failed${name === undefined ? "" : ` (${name})`}.`,
+    { cause: error },
+  );
 }
 
 function isStreamSecurityFailure(error: unknown): string | undefined {
@@ -521,6 +749,137 @@ function isStreamSecurityFailure(error: unknown): string | undefined {
     return code;
   }
   return undefined;
+}
+
+/* ------------------------------------------------------------------ */
+/* Images                                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Request-image limits (same defaults as Harness's generic OpenAI-style route,
+ * with a tighter total: E2EE expands the encrypted body). Over budget, the
+ * request fails with IMAGE_OFFLOAD_REQUIRED and Harness replaces the oldest
+ * images with text placeholders, then retries.
+ */
+const IMAGE_PIXEL_BUDGET = 2048 * 2048;
+const IMAGE_MAX_BYTES = 1024 * 1024;
+const MAX_REQUEST_IMAGES = 20;
+const MAX_REQUEST_IMAGE_BASE64_BYTES = 8 * 1024 * 1024;
+const IMAGE_OFFLOAD_REQUIRED = "IMAGE_OFFLOAD_REQUIRED";
+
+/** Aspect-preserving integer dimensions within a pixel budget (Harness's own projection). */
+function requestImageDimensions(
+  width: number,
+  height: number,
+  maxPixels: number,
+): { width: number; height: number } {
+  const scale = Math.min(1, Math.sqrt(maxPixels / (width * height)));
+  if (scale === 1) return { width, height };
+  if (width >= height) {
+    let w = Math.max(1, Math.floor(width * scale));
+    let h = Math.max(1, Math.round((w * height) / width));
+    while (w * h > maxPixels && w > 1) {
+      w -= 1;
+      h = Math.max(1, Math.round((w * height) / width));
+    }
+    return { width: w, height: h };
+  }
+  let h = Math.max(1, Math.floor(height * scale));
+  let w = Math.max(1, Math.round((h * width) / height));
+  while (w * h > maxPixels && h > 1) {
+    h -= 1;
+    w = Math.max(1, Math.round((h * width) / height));
+  }
+  return { width: w, height: h };
+}
+
+function imageTarget(image: ImageAttachmentRef): ImageRequestTarget {
+  return {
+    ...requestImageDimensions(image.width, image.height, IMAGE_PIXEL_BUDGET),
+    maxBytes: IMAGE_MAX_BYTES,
+  };
+}
+
+function imageIdentity(ref: ImageAttachmentRef): string {
+  return ref.name === undefined
+    ? String(ref.attachmentId)
+    : `${JSON.stringify(ref.name)} (${ref.attachmentId})`;
+}
+
+function imageExtension(mediaType: string): string {
+  switch (mediaType) {
+    case "image/png":
+      return ".png";
+    case "image/jpeg":
+      return ".jpg";
+    case "image/webp":
+      return ".webp";
+    case "image/gif":
+      return ".gif";
+    default:
+      return "";
+  }
+}
+
+function imageAccessText(ref: ImageAttachmentRef, access: ImageAccess): string {
+  return (
+    ` Normalized copy (read-only; may be resized or re-encoded): ${JSON.stringify(access.readonlyPath)}` +
+    ` (${ref.width}x${ref.height}px, ${ref.mediaType}).` +
+    " Source dimensions, format, and byte size may differ." +
+    ` Copy to a writable path ending in ${imageExtension(ref.mediaType)} before editing.`
+  );
+}
+
+/** The text handle Harness's own routes send beside each request image. */
+function imageHandleText(
+  ref: ImageAttachmentRef,
+  version: RequestImage,
+  access: ImageAccess | undefined,
+): string {
+  const preview = `Image ${imageIdentity(ref)}; request preview ${version.width}x${version.height}px.`;
+  return access === undefined
+    ? `${preview} It may be resized or re-encoded; source dimensions, format, and byte size may differ.`
+    : preview + imageAccessText(ref, access);
+}
+
+/** The placeholder Harness's own routes send for an offloaded image. */
+function offloadedImageText(ref: ImageAttachmentRef, access: ImageAccess | undefined): string {
+  const identity = `image omitted to fit request image limits; ${imageIdentity(ref)}.`;
+  return access === undefined
+    ? `[${identity} No local normalized image path is available; ask the user to attach it again if needed.]`
+    : `[${identity}${imageAccessText(ref, access)}]`;
+}
+
+function liveImages(message: RequestMessage): ImageBlock[] {
+  return message.content.filter(
+    (block): block is ImageBlock => block.type === "image" && block.offloaded !== true,
+  );
+}
+
+/** Oldest-first count of images to offload so the rest fit the budget (Harness's rule, quanta 1). */
+function imagesToOffload(base64Lengths: readonly number[]): number {
+  const total = base64Lengths.reduce((sum, bytes) => sum + bytes, 0);
+  const removeCount = Math.max(0, base64Lengths.length - MAX_REQUEST_IMAGES);
+  const removeBytes = Math.max(0, total - MAX_REQUEST_IMAGE_BASE64_BYTES);
+  if (removeCount === 0 && removeBytes === 0) return 0;
+  let count = 0;
+  let removed = 0;
+  for (const bytes of base64Lengths) {
+    if (count >= removeCount && removed >= removeBytes) break;
+    removed += bytes;
+    count += 1;
+  }
+  return count;
+}
+
+/** Prepared images for one request: bytes per attachment, plus path access for handles. */
+interface PreparedImages {
+  versions: ReadonlyMap<string, RequestImage>;
+  access(ref: ImageAttachmentRef): ImageAccess | undefined;
+}
+
+function dataUrl(version: RequestImage): string {
+  return `data:${version.mediaType};base64,${Buffer.from(version.data).toString("base64")}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -554,11 +913,70 @@ function toolCallsOf(
     });
 }
 
+/**
+ * Message content as it must go on the wire to NEAR's E2EE endpoint.
+ *
+ * The SDK encrypts a string content as that string, and a content-part list
+ * as its JSON text — so after decryption NEAR's server cannot tell the two
+ * apart and reads any content that is valid JSON back as structured content.
+ * A tool that prints `[]` therefore arrives as an EMPTY part list; the model
+ * host rejects the whole request ("Provider failed …: Upstream request
+ * failed", HTTP 400) and every later turn of that chat fails the same way.
+ *
+ * Text that parses as JSON goes out as an explicit one-part list instead:
+ * its JSON text decodes back to exactly that list, carrying the original text
+ * unchanged. Everything else stays a plain string, as before.
+ */
+function wireText(text: string): string | Record<string, unknown>[] {
+  try {
+    JSON.parse(text);
+  } catch {
+    return text;
+  }
+  return [{ type: "text", text }];
+}
+
 function reminder(text: string): string {
   return `<system-reminder>\n${text.replaceAll("</system-reminder>", "<\\/system-reminder>")}\n</system-reminder>`;
 }
 
-function translateMessages(options: GenerateOptions): Record<string, unknown>[] {
+/**
+ * User/tool content with images: text parts, and per image its text handle
+ * then an `image_url` data URL. Offloaded images become placeholder text.
+ * Returns undefined when the message has no image block (plain string path).
+ */
+function imageParts(
+  message: RequestMessage,
+  images: PreparedImages | undefined,
+): { text: string; images: Record<string, unknown>[] } | undefined {
+  if (!message.content.some((block) => block.type === "image")) return undefined;
+  const textParts: string[] = [];
+  const imageParts: Record<string, unknown>[] = [];
+  for (const block of message.content) {
+    if (block.type === "text") {
+      if (block.text.length > 0) textParts.push(block.text);
+      continue;
+    }
+    if (block.type !== "image") continue;
+    const access = images?.access(block.attachment);
+    if (block.offloaded === true) {
+      textParts.push(offloadedImageText(block.attachment, access));
+      continue;
+    }
+    const version = images?.versions.get(block.attachment.attachmentId);
+    if (version === undefined) {
+      throw fail("UNSUPPORTED_CONTENT", "An image in this request was not prepared.");
+    }
+    imageParts.push({ type: "text", text: imageHandleText(block.attachment, version, access) });
+    imageParts.push({ type: "image_url", image_url: { url: dataUrl(version) } });
+  }
+  return { text: textParts.join("\n\n"), images: imageParts };
+}
+
+function translateMessages(
+  options: GenerateOptions,
+  images?: PreparedImages,
+): Record<string, unknown>[] {
   const systemParts: string[] = [];
   if (typeof options.system === "string" && options.system.trim().length > 0) {
     systemParts.push(options.system);
@@ -577,11 +995,28 @@ function translateMessages(options: GenerateOptions): Record<string, unknown>[] 
 
   const out: Record<string, unknown>[] = [];
   if (systemParts.length > 0) {
-    out.push({ role: "system", content: systemParts.join("\n\n") });
+    out.push({ role: "system", content: wireText(systemParts.join("\n\n")) });
   }
+
+  // Chat Completions tool messages carry text only, so a tool result's images
+  // travel in one user message right after the run of tool results (a user
+  // message between two tool results would break the tool-call pairing).
+  let pendingToolImages: Record<string, unknown>[] = [];
+  const flushToolImages = (): void => {
+    if (pendingToolImages.length === 0) return;
+    out.push({
+      role: "user",
+      content: [
+        { type: "text", text: "Images returned by the tool results above:" },
+        ...pendingToolImages,
+      ],
+    });
+    pendingToolImages = [];
+  };
 
   for (; cursor < options.messages.length; cursor += 1) {
     const message = options.messages[cursor];
+    if (message.role !== "tool") flushToolImages();
 
     if (message.role === "system" || message.role === "developer") {
       const text = textOf(message);
@@ -593,10 +1028,25 @@ function translateMessages(options: GenerateOptions): Record<string, unknown>[] 
       if (typeof message.toolCallId !== "string" || message.toolCallId.length === 0) {
         throw fail("INVALID_REQUEST", "A tool result message is missing its tool call id.");
       }
+      const withImages = imageParts(message, images);
+      if (withImages !== undefined) {
+        const handles = withImages.images
+          .filter((part) => part.type === "text")
+          .map((part) => part.text as string);
+        out.push({
+          role: "tool",
+          tool_call_id: message.toolCallId,
+          content: wireText(
+            [withImages.text, ...handles].filter((t) => t.length > 0).join("\n\n") || "(no output)",
+          ),
+        });
+        pendingToolImages.push(...withImages.images);
+        continue;
+      }
       out.push({
         role: "tool",
         tool_call_id: message.toolCallId,
-        content: textOf(message) || "(no output)",
+        content: wireText(textOf(message) || "(no output)"),
       });
       continue;
     }
@@ -607,7 +1057,7 @@ function translateMessages(options: GenerateOptions): Record<string, unknown>[] 
       const calls = toolCallsOf(message);
       const assistant: Record<string, unknown> = {
         role: "assistant",
-        content: text.length > 0 ? text : calls.length > 0 ? null : "",
+        content: text.length > 0 ? wireText(text) : calls.length > 0 ? null : "",
       };
       if (reasoning.length > 0) assistant.reasoning_content = reasoning;
       if (calls.length > 0) {
@@ -621,8 +1071,17 @@ function translateMessages(options: GenerateOptions): Record<string, unknown>[] 
       continue;
     }
 
-    out.push({ role: "user", content: textOf(message) });
+    const withImages = imageParts(message, images);
+    if (withImages !== undefined) {
+      const content: Record<string, unknown>[] = [];
+      if (withImages.text.length > 0) content.push({ type: "text", text: withImages.text });
+      content.push(...withImages.images);
+      out.push({ role: "user", content: content.length > 0 ? content : "" });
+      continue;
+    }
+    out.push({ role: "user", content: wireText(textOf(message)) });
   }
+  flushToolImages();
 
   return out;
 }
@@ -631,8 +1090,9 @@ function buildRequestBody(
   options: GenerateOptions,
   model: string,
   config: ResolvedConfig,
+  images?: PreparedImages,
 ): Record<string, unknown> {
-  const messages = translateMessages(options);
+  const messages = translateMessages(options, images);
   const body: Record<string, unknown> = {
     model,
     messages,
@@ -690,8 +1150,13 @@ function mapUsage(value: unknown): TokenUsage | undefined {
   const completionDetails = asRecord(usageRecord.completion_tokens_details) ?? {};
   const cacheRead = positiveInteger(promptDetails.cached_tokens);
   const reasoningTokens = positiveInteger(completionDetails.reasoning_tokens);
+  // Harness's token meter expects `inputTokens` to be the UNCACHED prompt
+  // portion and adds `cacheReadTokens` on top to get the prompt size.
+  // `prompt_tokens` already includes the cached prefix, so reporting it here
+  // double-counts the cache hit and roughly doubles reported occupancy.
+  const inputTokens = cacheRead === undefined ? prompt : Math.max(0, prompt - cacheRead);
   return {
-    inputTokens: prompt,
+    inputTokens,
     outputTokens: output,
     totalTokens: total,
     ...(cacheRead === undefined ? {} : { cacheReadTokens: cacheRead }),
@@ -744,15 +1209,109 @@ export class NearAiE2eeAdapter {
   #client: InferenceClientLike | undefined;
   #clientKey: string | undefined;
   #lockout: string | undefined;
+  readonly #resolveAttachments: (() => AttachmentStoreLike | undefined) | undefined;
+  readonly #resolveImageAccess:
+    | ((attachments: AttachmentStoreLike, ref: ImageAttachmentRef) => ImageAccess | undefined)
+    | undefined;
 
   constructor(
     config: NearAiE2eeConfig = {},
-    deps: { createClient?: CreateClient; resolveStoredKey?: StoredKeyResolver } = {},
+    deps: {
+      createClient?: CreateClient;
+      resolveStoredKey?: StoredKeyResolver;
+      /** Harness's attachment service, resolved per request (images). */
+      resolveAttachments?: () => AttachmentStoreLike | undefined;
+      /** Map an image to the read-only path the model's tools can open. */
+      resolveImageAccess?: (
+        attachments: AttachmentStoreLike,
+        ref: ImageAttachmentRef,
+      ) => ImageAccess | undefined;
+    } = {},
   ) {
     this.#config = resolveConfig(config);
     this.#createClient = deps.createClient ?? createSdkClient;
     this.#resolveStoredKey = deps.resolveStoredKey;
+    this.#resolveAttachments = deps.resolveAttachments;
+    this.#resolveImageAccess = deps.resolveImageAccess;
     this.#slots = new SlotQueue(this.#config.maxConcurrentRequests);
+  }
+
+  /**
+   * Size Harness re-encodes an image to before sending it (used for previews
+   * and token estimates as well as the request itself, so they agree).
+   */
+  imageRequestTarget(provider: string, _model: string, image: ImageAttachmentRef): ImageRequestTarget {
+    if (provider !== PROVIDER) {
+      throw fail("INVALID_PROVIDER", `nearai-e2ee does not own provider "${provider}".`);
+    }
+    return imageTarget(image);
+  }
+
+  /** NEAR publishes no per-image token price; Harness falls back to its neutral estimate. */
+  imageRequestPricing(provider: string, _model: string): undefined {
+    if (provider !== PROVIDER) {
+      throw fail("INVALID_PROVIDER", `nearai-e2ee does not own provider "${provider}".`);
+    }
+    return undefined;
+  }
+
+  /**
+   * Read every retained image's request bytes, or fail with
+   * IMAGE_OFFLOAD_REQUIRED naming how many oldest ones Harness must offload.
+   */
+  async #prepareImages(
+    options: GenerateOptions,
+    signal: AbortSignal,
+  ): Promise<PreparedImages | undefined> {
+    if (!options.messages.some((message) => message.content.some((block) => block.type === "image"))) {
+      return undefined;
+    }
+    for (const message of options.messages) {
+      if (message.role !== "user" && message.role !== "tool" && liveImages(message).length > 0) {
+        throw fail(
+          "UNSUPPORTED_CONTENT",
+          `nearai-e2ee sends images only in user messages and tool results, not ${message.role} messages.`,
+        );
+      }
+    }
+    const attachments = this.#resolveAttachments?.();
+    const access = (ref: ImageAttachmentRef): ImageAccess | undefined => {
+      if (attachments === undefined) return undefined;
+      try {
+        return this.#resolveImageAccess?.(attachments, ref);
+      } catch {
+        return undefined;
+      }
+    };
+    const occurrences = options.messages.flatMap(liveImages);
+    if (occurrences.length === 0) return { versions: new Map(), access };
+    if (attachments === undefined || typeof attachments.readImageRequest !== "function") {
+      throw fail(
+        "UNSUPPORTED_CONTENT",
+        "nearai-e2ee image input needs Harness's attachment service, which is not available.",
+      );
+    }
+    const versions = new Map<string, RequestImage>();
+    for (const block of occurrences) {
+      const ref = block.attachment;
+      if (!versions.has(ref.attachmentId)) {
+        versions.set(ref.attachmentId, await attachments.readImageRequest(ref, imageTarget(ref), signal));
+      }
+    }
+    const offload = imagesToOffload(
+      occurrences.map((block) => {
+        const bytes = (versions.get(block.attachment.attachmentId) as RequestImage).bytes;
+        return 4 * Math.ceil(bytes / 3);
+      }),
+    );
+    if (offload > 0) {
+      throw fail(
+        IMAGE_OFFLOAD_REQUIRED,
+        `nearai-e2ee request images exceed the route image budget; ${offload} more oldest occurrence(s) must be offloaded.`,
+        { offloadImages: offload },
+      );
+    }
+    return { versions, access };
   }
 
   providerInfo(provider: string): ProviderInfo {
@@ -766,17 +1325,22 @@ export class NearAiE2eeAdapter {
     if (provider !== PROVIDER) {
       throw fail("INVALID_PROVIDER", `nearai-e2ee does not own provider "${provider}".`);
     }
-    // Zero automatic retries: a security failure must never be retried, and a
-    // paid request should not be repeated without the caller asking.
+    // Default: zero automatic retries — a paid request is not repeated unless
+    // the operator opts in with `retryPolicy`. A security failure can never be
+    // listed (see RETRYABLE_CODES). Harness discards a failed attempt's partial
+    // output and runs no tool from it, so a retry starts clean.
+    // Harness's RESOLVED policy is flat: the backoff fields sit beside `mode`
+    // (only the config input nests them under `backoff`). Nested here, Harness
+    // reads initialDelayMs as undefined, computes a NaN delay and cannot record
+    // its `llm/retry` event ("carries non-JSON-serializable data").
+    const policy = this.#config.retryPolicy;
     return Object.freeze({
-      mode: "normal",
-      maxRetries: 0,
-      retryableCodes: Object.freeze(["RATE_LIMIT"]),
-      backoff: Object.freeze({
-        initialDelayMs: 500,
-        maxDelayMs: 10_000,
-        jitterRatio: 0.1,
-      }),
+      mode: policy.mode,
+      maxRetries: policy.maxRetries,
+      retryableCodes: Object.freeze([...policy.retryableCodes]),
+      initialDelayMs: policy.backoff.initialDelayMs,
+      maxDelayMs: policy.backoff.maxDelayMs,
+      jitterRatio: policy.backoff.jitterRatio,
     });
   }
 
@@ -789,7 +1353,7 @@ export class NearAiE2eeAdapter {
         provider: PROVIDER,
         id: model.id,
         name: model.name,
-        inputModalities: ["text"] as const,
+        inputModalities: ["text", "image"] as const,
       })),
     );
   }
@@ -809,7 +1373,7 @@ export class NearAiE2eeAdapter {
       provider: PROVIDER,
       id: known.id,
       name: known.name,
-      inputModalities: ["text"],
+      inputModalities: ["text", "image"],
       context: { contextWindow: this.#config.contextWindow },
       defaultMaxTokens: this.#config.maxOutputTokens,
       reasoning: {
@@ -859,7 +1423,8 @@ export class NearAiE2eeAdapter {
     await this.#slots.acquire(options.signal);
     try {
       const { signal, timedOut } = requestSignal(options.signal, this.#config.requestTimeoutMs);
-      const body = buildRequestBody(options, options.model, this.#config);
+      const images = await this.#prepareImages(options, signal);
+      const body = buildRequestBody(options, options.model, this.#config, images);
 
       let stream: AsyncIterable<ChatCompletionChunk>;
       try {
@@ -997,6 +1562,11 @@ export class NearAiE2eeAdapter {
       }
 
       if (callerAborted(options.signal)) throw aborted();
+      // The OpenAI stream ends SILENTLY when its signal aborts, so a timeout
+      // mid-stream looks like a normal end here. Report it as a timeout —
+      // never verify a truncated response (that misreports it as a
+      // verification failure and latches the lockout).
+      if (timedOut()) throw fail("TIMEOUT", "NEAR AI request timed out.");
 
       if (completionId === undefined) {
         this.#latch("the completion had no verification id");
@@ -1151,7 +1721,11 @@ interface PluginContext {
   llm: {
     registerAdapter(providers: string[], adapter: NearAiE2eeAdapter): unknown;
   };
-  get?: (name: "credentials") => CredentialServiceLike | undefined;
+  get?: {
+    (name: "credentials"): CredentialServiceLike | undefined;
+    (name: "attachments"): AttachmentStoreLike | undefined;
+    (name: "fs"): { processPathFromHostPath?(hostPath: string): string | undefined } | undefined;
+  };
 }
 
 export const inject = ["llm"];
@@ -1176,6 +1750,18 @@ export function apply(ctx: PluginContext, config: NearAiE2eeConfig = {}): void {
     return undefined;
   };
 
-  const adapter = new NearAiE2eeAdapter(config, { resolveStoredKey });
+  const adapter = new NearAiE2eeAdapter(config, {
+    resolveStoredKey,
+    // Same wiring as Harness's own DeepSeek route: the attachment service
+    // holds image bytes; the fs service maps its host path into the path the
+    // model's tools see, so the image's text handle names a readable copy.
+    resolveAttachments: () => ctx.get?.("attachments"),
+    resolveImageAccess: (attachments, ref) => {
+      const hostPath = attachments.imageHostPath?.(ref);
+      if (hostPath === undefined) return undefined;
+      const readonlyPath = ctx.get?.("fs")?.processPathFromHostPath?.(hostPath);
+      return readonlyPath === undefined ? undefined : { readonlyPath };
+    },
+  });
   ctx.llm.registerAdapter([PROVIDER], adapter);
 }

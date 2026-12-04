@@ -12,11 +12,11 @@ and calls the official `@nearai/inference-sdk` directly.
 Requirements: Node.js 22 or newer, pnpm on `PATH`, and a DeepSeek Harness
 installation with the `dsh` CLI.
 
-The packaged build is `dsh-llm-nearai-tee-0.3.1.tgz`, in this folder. Install it
+The packaged build is `dsh-llm-nearai-tee-0.3.2.tgz`, in this folder. Install it
 into the profile that runs your Harness:
 
 ```sh
-dsh plugin --profile web add "file:$PWD/dsh-llm-nearai-tee-0.3.1.tgz"
+dsh plugin --profile web add "file:$PWD/dsh-llm-nearai-tee-0.3.2.tgz"
 ```
 
 Replace `web` with your profile name — the Desktop app uses `desktop`. The
@@ -135,12 +135,15 @@ persistent, scoped to Harness, and not visible to every GUI app.
 ## Build
 
 ```sh
+npm install
 npm run build
 ```
 
-The committed runtime entry is `lib/index.js`. Rebuild after changing
-`src/index.ts`. The browser half is the plain-JavaScript `client.js`, which
-needs no build step.
+`typescript` 5.9.3 and `@types/node` 24.19.2 (the Node 24 line) are pinned in
+`devDependencies`; `npm install` installs them, then `npm run build` runs
+`tsc -p tsconfig.json`. The committed runtime entry is `lib/index.js`. Rebuild
+after changing `src/index.ts`. The browser half is the plain-JavaScript
+`client.js`, which needs no build step.
 
 ## Tests
 
@@ -281,10 +284,13 @@ automatic fallback.
 
 ## Updating the SDK
 
-The plugin pins `@nearai/inference-sdk` to `0.2.1`. To update:
+The plugin pins `@nearai/inference-sdk` to `0.3.0`. To update:
 
 1. Review the new SDK's `InferenceClient`, `verifyResponse`, and E2EE/attestation
    docs.
 2. Update the exact version in `package.json`.
-3. Rebuild and rerun `node --test test/adapter.test.mjs`.
-4. Re-run one minimal live verification before relying on it.
+3. Run `npm install` to sync `package-lock.json` and install the pinned
+   `typescript` and `@types/node` devDependencies.
+4. Run `npm run build` to regenerate `lib/index.js`, then rerun
+   `node --test test/adapter.test.mjs`.
+5. Re-run one minimal live verification before relying on it.

@@ -23,7 +23,7 @@ import { InferenceClient } from "@nearai/inference-sdk/node";
 const PROVIDER = "nearai-e2ee";
 const DISPLAY_NAME = "NEAR AI — Verified Private TEE (E2EE)";
 const BASE_URL = "https://cloud-api.near.ai/v1";
-const USER_AGENT = "dsh-llm-nearai-tee/0.3.1";
+const USER_AGENT = "dsh-llm-nearai-tee/0.3.2";
 
 /** The only model IDs this route will ever send. */
 const MODELS = [

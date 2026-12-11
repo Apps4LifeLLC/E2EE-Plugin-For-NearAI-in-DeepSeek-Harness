@@ -21,6 +21,18 @@ Every request on `nearai-e2ee` goes through these steps, in order:
    requests on this route are refused until Harness restarts. The plugin fails
    closed rather than continuing unverified.
 
+### Key acceptance
+
+A TLS peer is accepted only when its SPKI fingerprint equals the fingerprint
+bound in a fresh, quote-verified attestation. A certificate that merely chains to
+a public CA is not, by itself, evidence that the endpoint is the attested TEE.
+
+That is why a `binding.spki_fingerprint_mismatch` is never "fixed" by trusting
+the new certificate. The plugin clears the *cached attestation* and re-attests
+once with a fresh nonce; the new connection must still prove the key it serves.
+If it cannot, the request fails closed with `ATTESTATION_BINDING_FAILED` and the
+turn is not sent. Clearing the cache is safe; clearing the check is not.
+
 E2EE, attestation and receipt verification are always on. No configuration
 field, environment variable or model setting disables them, and the plugin has
 no plaintext fallback route. Only two model IDs are allowlisted.
@@ -40,6 +52,14 @@ no plaintext fallback route. Only two model IDs are allowlisted.
 - **Correctness or safety of a reply.** Encrypted transport says nothing about
   whether a response is accurate or safe to act on.
 - **Secrets you paste into chat.** A green badge does not make it a good idea.
+- **A compromised TEE.** An enclave that has been compromised, or an operator
+  holding the gateway signing key, can attest its own key, so the binding check
+  passes. No client-side pinning detects that class; only an append-only
+  attestation log would make a silent change visible.
+- **Which enclave image is running.** The SDK verifies that the quote is valid,
+  but this plugin supplies no `deploymentPolicy`, so it does not compare
+  measurements or image digests to an allowlist. See "Verified vs. not verified"
+  in the README.
 
 ## Credentials
 
@@ -57,6 +77,13 @@ A request that runs past its deadline is reported as `TIMEOUT` and does not
 latch the verification lockout; only a failed signature does. Optional retries
 never retry a verification failure, and the retryable codes are limited to
 `EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER` and `TRANSPORT`.
+
+A `binding.*`, `quote.*`, `policy.*`, `measurement.*`, `gpu.*`, `provenance.*`,
+`e2ee.*` or `signature.*` SDK failure is reported as
+`ATTESTATION_BINDING_FAILED`, never as `INVALID_REQUEST`. A preflight binding
+failure fails the turn without latching, so a transient multi-instance mismatch
+does not become a permanent outage; a mid-stream security failure or an
+unverifiable receipt still latches the lockout.
 
 ## Delegated work
 

@@ -851,3 +851,88 @@ test("a JSON-looking tool result beside an image keeps its text in the tool mess
   assert.ok(typeof tool.content === "string", "text plus image handle is not itself JSON");
   assert.match(tool.content, /^\[\]\n\nImage sha256:i/);
 });
+
+function bindingFailure(code = "binding.spki_fingerprint_mismatch") {
+  const error = new Error("SPKI mismatch");
+  error.failure = { code };
+  return error;
+}
+
+test("a binding mismatch re-attests once instead of failing the turn", async () => {
+  let clients = 0;
+  const instance = new NearAiE2eeAdapter(
+    { apiKeyEnv: "NEARAI_API_KEY" },
+    {
+      createClient: () => {
+        clients += 1;
+        const generation = clients;
+        return {
+          chat: {
+            completions: {
+              create: async () => {
+                if (generation === 1) throw bindingFailure();
+                return streamChunks({ text: "ok" });
+              },
+            },
+          },
+          verifyResponse: async () => ({ signatureKind: "provider_tee" }),
+        };
+      },
+    },
+  );
+
+  const { chunks, error } = await drain(instance);
+  assert.equal(error, undefined);
+  assert.ok(chunks.some((chunk) => chunk.type === "text-delta"));
+  assert.equal(clients, 2, "a re-attest creates exactly one new client");
+  assert.deepEqual(
+    instance.securityEvents().map((event) => event.kind),
+    ["reattest"],
+  );
+});
+
+test("a persistent binding mismatch is ATTESTATION_BINDING_FAILED, not INVALID_REQUEST, and does not latch", async () => {
+  let clients = 0;
+  const instance = new NearAiE2eeAdapter(
+    { apiKeyEnv: "NEARAI_API_KEY" },
+    {
+      createClient: () => {
+        clients += 1;
+        return fakeClient({
+          onCreate: () => {
+            throw bindingFailure();
+          },
+        });
+      },
+    },
+  );
+
+  const first = await drain(instance);
+  assert.equal(first.chunks.length, 0);
+  assert.equal(first.error.code, "ATTESTATION_BINDING_FAILED");
+  assert.notEqual(first.error.code, "INVALID_REQUEST");
+
+  const second = await drain(instance);
+  assert.equal(second.error.code, "ATTESTATION_BINDING_FAILED");
+  assert.notEqual(second.error.code, "VERIFICATION_LOCKOUT");
+  assert.ok(clients >= 2, "each attempt re-attests at most once");
+  assert.ok(instance.securityEvents().some((event) => event.kind === "reattest"));
+});
+
+test("an E2EE failure in the request phase is a binding failure, not a bad request", async () => {
+  const instance = new NearAiE2eeAdapter(
+    { apiKeyEnv: "NEARAI_API_KEY" },
+    {
+      createClient: () =>
+        fakeClient({
+          onCreate: () => {
+            throw bindingFailure("e2ee.model_public_key_mismatch");
+          },
+        }),
+    },
+  );
+
+  const { error } = await drain(instance);
+  assert.equal(error.code, "ATTESTATION_BINDING_FAILED");
+  assert.match(error.message, /e2ee\.model_public_key_mismatch/);
+});

@@ -641,6 +641,32 @@ function streamErrorLabel(error: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * SDK codes that mean "the endpoint could not prove it is the attested TEE".
+ * These are security failures, not malformed requests. Keeping the list in one
+ * place stops a future code from silently falling through to INVALID_REQUEST.
+ */
+const SECURITY_FAILURE_PREFIXES = [
+  "binding.",
+  "quote.",
+  "policy.",
+  "measurement.",
+  "gpu.",
+  "provenance.",
+  "e2ee.",
+  "signature.",
+] as const;
+
+function isSecurityFailureCode(code: string): boolean {
+  return SECURITY_FAILURE_PREFIXES.some((prefix) => code.startsWith(prefix));
+}
+
+/** The SDK's typed security code, found on the error or down its cause chain. */
+function securityFailureCode(error: unknown): string | undefined {
+  const code = sdkFailureOf(error)?.code;
+  return typeof code === "string" && isSecurityFailureCode(code) ? code : undefined;
+}
+
 function mapSdkError(
   error: unknown,
   phase: "request" | "verify",
@@ -673,6 +699,18 @@ function mapSdkError(
     return fail(
       "RESPONSE_VERIFICATION_FAILED",
       `NEAR AI response verification failed${sdkCode === undefined ? "" : ` (${sdkCode})`}.`,
+      { cause: error },
+    );
+  }
+
+  // A failed attestation/E2EE/TLS binding is a security event. The old fallback
+  // reported it as INVALID_REQUEST ("NEAR AI rejected the request"), which told
+  // the user their prompt was malformed when the endpoint could not be proven.
+  const securityCode = securityFailureCode(error);
+  if (securityCode !== undefined) {
+    return fail(
+      "ATTESTATION_BINDING_FAILED",
+      `NEAR AI could not prove this endpoint is the attested TEE (${securityCode}).`,
       { cause: error },
     );
   }
@@ -738,17 +776,6 @@ function mapSdkError(
     `NEAR AI request failed${name === undefined ? "" : ` (${name})`}.`,
     { cause: error },
   );
-}
-
-function isStreamSecurityFailure(error: unknown): string | undefined {
-  const code = sdkFailureOf(error)?.code;
-  if (
-    typeof code === "string" &&
-    (code.startsWith("e2ee.") || code.startsWith("signature."))
-  ) {
-    return code;
-  }
-  return undefined;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1209,6 +1236,12 @@ export class NearAiE2eeAdapter {
   #client: InferenceClientLike | undefined;
   #clientKey: string | undefined;
   #lockout: string | undefined;
+  /**
+   * Bounded in-memory audit of attestation/binding events. Never contains prompt
+   * text, response bodies, or key material. A host logger hook would make this
+   * persistent; until then it is the only record of a re-attest.
+   */
+  readonly #securityEvents: { at: number; kind: string; code: string }[] = [];
   readonly #resolveAttachments: (() => AttachmentStoreLike | undefined) | undefined;
   readonly #resolveImageAccess:
     | ((attachments: AttachmentStoreLike, ref: ImageAttachmentRef) => ImageAccess | undefined)
@@ -1418,7 +1451,7 @@ export class NearAiE2eeAdapter {
     }
 
     const apiKey = await this.#resolveApiKey();
-    const client = this.#clientFor(apiKey);
+    let client = this.#clientFor(apiKey);
 
     await this.#slots.acquire(options.signal);
     try {
@@ -1427,15 +1460,38 @@ export class NearAiE2eeAdapter {
       const body = buildRequestBody(options, options.model, this.#config, images);
 
       let stream: AsyncIterable<ChatCompletionChunk>;
-      try {
-        stream = await client.chat.completions.create(body, { signal });
-      } catch (error) {
-        throw mapSdkError(
-          error,
-          "request",
-          timedOut(),
-          callerAborted(options.signal),
-        );
+      let reattested = false;
+      for (;;) {
+        try {
+          stream = await client.chat.completions.create(body, { signal });
+          break;
+        } catch (error) {
+          const rawCode = sdkFailureOf(error)?.code;
+          const code = typeof rawCode === "string" ? rawCode : undefined;
+          // Documented multi-instance case: the attestation connection and this
+          // request landed on different backend nodes, so the pinned SPKI does
+          // not match. Re-attest once with a fresh nonce and let the SDK pin the
+          // key it observes now. This never relaxes the check: a real
+          // substitution is unbound and fails again on the retry.
+          if (
+            code === "binding.spki_fingerprint_mismatch" &&
+            !reattested &&
+            !timedOut() &&
+            !callerAborted(options.signal)
+          ) {
+            reattested = true;
+            this.#recordSecurityEvent("reattest", code);
+            this.#resetClient();
+            client = this.#clientFor(apiKey);
+            continue;
+          }
+          throw mapSdkError(
+            error,
+            "request",
+            timedOut(),
+            callerAborted(options.signal),
+          );
+        }
       }
 
       let completionId: string | undefined;
@@ -1549,8 +1605,9 @@ export class NearAiE2eeAdapter {
         }
       } catch (error) {
         if (callerAborted(options.signal)) throw aborted(error);
-        const securityCode = isStreamSecurityFailure(error);
+        const securityCode = securityFailureCode(error);
         if (securityCode !== undefined) {
+          this.#recordSecurityEvent("stream_security", securityCode);
           this.#latch(`the response stream failed ${securityCode}`);
           throw fail(
             "RESPONSE_VERIFICATION_FAILED",
@@ -1582,6 +1639,11 @@ export class NearAiE2eeAdapter {
         signatureKind = verified.signatureKind;
       } catch (error) {
         if (callerAborted(options.signal)) throw aborted(error);
+        const receiptCode = sdkFailureOf(error)?.code;
+        this.#recordSecurityEvent(
+          "receipt",
+          typeof receiptCode === "string" ? receiptCode : "receipt_unverified",
+        );
         this.#latch("the receipt could not be verified");
         throw mapSdkError(error, "verify", false, false);
       }
@@ -1667,6 +1729,30 @@ export class NearAiE2eeAdapter {
         `A previous NEAR AI response failed verification (${reason}). ` +
         "Refusing further requests until Harness is restarted or this plugin is reloaded.";
     }
+  }
+
+  /**
+   * Bounded audit of attestation/binding events. Each entry is a timestamp, a
+   * machine kind, and the SDK code — never prompt, response, or key material.
+   * Intended for tests and a future host-facing diagnostics surface.
+   */
+  securityEvents(): readonly { at: number; kind: string; code: string }[] {
+    return this.#securityEvents.map((event) => ({ ...event }));
+  }
+
+  #recordSecurityEvent(kind: string, code: string): void {
+    this.#securityEvents.push({ at: Date.now(), kind, code });
+    if (this.#securityEvents.length > 32) this.#securityEvents.shift();
+  }
+
+  /**
+   * Drop the cached SDK client so the next call re-runs attestation with a fresh
+   * nonce. This clears the *cache*, never the *check*: the new client still
+   * pins and verifies the SPKI it observes.
+   */
+  #resetClient(): void {
+    this.#client = undefined;
+    this.#clientKey = undefined;
   }
 
   async #resolveApiKey(): Promise<string> {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-nearai-tee",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "description": "NEAR AI E2EE provider for DeepSeek Harness: verified TEE attestation, field-level encryption, provider_tee response receipts, and an E2EE verification badge.",
   "type": "module",

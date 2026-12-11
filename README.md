@@ -277,6 +277,24 @@ not changed by this plugin; on it the badge reads `Not E2EE`.
 - Text shown live before `verifyResponse` succeeds. Tool calls are held back,
   but the operator explicitly chose live text.
 
+## Troubleshooting: `binding.spki_fingerprint_mismatch`
+
+This code means the TLS peer served a key that does not match the SPKI bound in
+the gateway attestation. It is fail-closed: no prompt is sent.
+
+The usual benign cause is a multi-instance gateway. `cloud-api.near.ai` can
+resolve to more than one backend, and each may serve its own certificate. The
+SDK attests on one connection and pins later requests on new connections, so a
+request that lands on another node fails the binding. The plugin re-attests once
+with a fresh nonce; if that also fails, the turn fails with
+`ATTESTATION_BINDING_FAILED`.
+
+Do not disable TLS binding (`gatewayVerification.includeSpkiFingerprint: false`)
+or clear the pin as a workaround. Either accepts an unattested certificate,
+which is the exact case the check exists to catch. Report the mismatch to NEAR
+AI: the durable fix is a shared certificate across the fleet, or attestation and
+request on the same TLS connection.
+
 ## Stopping requests
 
 Disable or remove this bundle in the Harness plugin manager, or change the
@@ -285,7 +303,13 @@ automatic fallback.
 
 ## Updating the SDK
 
-The plugin pins `@nearai/inference-sdk` to `0.3.0`. To update:
+The plugin pins `@nearai/inference-sdk` to `0.3.0`, which implements E2EE v3.
+SDK `0.4.0` makes E2EE v4 the default (whole-payload encryption, timestamps,
+replay protection). v4 changes the E2EE payload format, **not** the TLS/SPKI
+attestation binding, so it does not by itself fix
+`binding.spki_fingerprint_mismatch`.
+
+To update:
 
 1. Review the new SDK's `InferenceClient`, `verifyResponse`, and E2EE/attestation
    docs.
